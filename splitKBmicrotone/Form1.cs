@@ -21,10 +21,29 @@ namespace splitKBmicrotone
         private readonly ConcurrentDictionary<int, int> noteToChannel = new();
         private readonly object channelLock = new();
 
+        //per-channel bend tracking for glide continuity
+        private readonly ConcurrentDictionary<int, int> channelCurrentBend = new();
+
         //volatile tuning function. takes midi note, returns pitch offset in cents
         private volatile Func<int, double> getCentsForNote = _ => 0.0;
         //state of c6 key to use as modifier key
         private volatile bool c6Held = false;
+
+        //c6 sustain hold: notes held while c6 is down, released when c6 is released
+        private readonly List<(int channel, int noteNumber)> sustainedNotes = new();
+        private readonly object sustainLock = new();
+
+        //b5 bend modifier: mute new notes while held, bend existing notes to them on release
+        private volatile bool b5Held = false;
+        private readonly List<int> b5TargetNotes = new();
+        private readonly List<(int channel, int noteNumber)> b5ActiveNotes = new();
+        private readonly object b5Lock = new();
+
+        //glide settings
+        private const int GlideIntervalMs = 10;//timer tick interval
+        private const int GlideDurationMs = 500;//total glide time in ms
+        private readonly List<System.Threading.Timer> glideTimers = new();
+        private readonly object glideLock = new();
 
         public Form1()
         {
@@ -35,6 +54,7 @@ namespace splitKBmicrotone
             rbQuarterToneUp.CheckedChanged += (_, _) => UpdateTuningMode();
             rbC6Modifier24tet.CheckedChanged += (_, _) => UpdateTuningMode();
             rbJustIntonationC.CheckedChanged += (_, _) => UpdateTuningMode();
+            rbC6Sustain.CheckedChanged += (_, _) => UpdateTuningMode();
         }
 
         private void UpdateTuningMode()
@@ -47,6 +67,8 @@ namespace splitKBmicrotone
                 getCentsForNote = Tuning_c6Modifier24tet;
             else if (rbJustIntonationC.Checked)
                 getCentsForNote = Tuning_JustIntonationC;
+            else if (rbC6Sustain.Checked)
+                getCentsForNote = Tuning_Passthrough;
         }
 
         //METHODS FOR TUNING OPTIONS------------------------
@@ -100,6 +122,8 @@ namespace splitKBmicrotone
                     freeChannels.Enqueue(ch);
             }
 
+            channelCurrentBend.Clear();
+
             UpdateTuningMode();
 
             midiIn.MessageReceived += MidiIn_MessageReceived;
@@ -143,14 +167,68 @@ namespace splitKBmicrotone
         {
             if (midiOut == null) return;
 
+            //handle b5 modifier key (note 83) in C6 Sustain mode
+            if (noteOn.NoteNumber == 83 && rbC6Sustain.Checked)
+            {
+                b5Held = true;
+                // snapshot currently sustained notes for bend targeting
+                lock (b5Lock)
+                {
+                    b5TargetNotes.Clear();
+                    b5ActiveNotes.Clear();
+
+                    lock (sustainLock)
+                    {
+                        b5ActiveNotes.AddRange(sustainedNotes);
+                    }
+                }
+                return;
+            }
+
             //set the c6Held modifier state
             if (noteOn.NoteNumber == 84)
             {
                 c6Held = true;
-                // Send C6 normally on channel 1 unless c6Modifier24tet radio button is checked
-                if (!rbC6Modifier24tet.Checked)
+                // Send C6 normally on channel 1 unless a c6 modifier mode is checked
+                if (!rbC6Modifier24tet.Checked && !rbC6Sustain.Checked)
                 {
                     SendRawNoteOn(1, 84, noteOn.Velocity);
+                }
+                return;
+            }
+
+            // In C6 Sustain mode with b5 held, mute the note but store its target
+            if (rbC6Sustain.Checked && b5Held)
+            {
+                lock (b5Lock)
+                {
+                    b5TargetNotes.Add(noteOn.NoteNumber);
+                }
+                return;
+            }
+
+            // In C6 Sustain mode, every note gets its own MPE channel
+            if (rbC6Sustain.Checked)
+            {
+                int channel;
+                lock (channelLock)
+                {
+                    if (freeChannels.Count == 0)
+                        return;
+                    channel = freeChannels.Dequeue();
+                    noteToChannel[noteOn.NoteNumber] = channel;
+                }
+
+                channelCurrentBend[channel] = PitchBendCenter;
+                SendRawPitchBend(channel, PitchBendCenter);
+                SendRawNoteOn(channel, noteOn.NoteNumber, noteOn.Velocity);
+
+                if (c6Held)
+                {
+                    lock (sustainLock)
+                    {
+                        sustainedNotes.Add((channel, noteOn.NoteNumber));
+                    }
                 }
                 return;
             }
@@ -164,36 +242,66 @@ namespace splitKBmicrotone
                 return;
             }
 
-            int channel;
-
-            lock (channelLock)
             {
-                if (freeChannels.Count == 0)
-                    return;
+                int channel;
+                lock (channelLock)
+                {
+                    if (freeChannels.Count == 0)
+                        return;
+                    channel = freeChannels.Dequeue();
+                    noteToChannel[noteOn.NoteNumber] = channel;
+                }
 
-                channel = freeChannels.Dequeue();
-                noteToChannel[noteOn.NoteNumber] = channel;
+                // This synth needs: note-on first, then bend
+                SendRawNoteOn(channel, noteOn.NoteNumber, noteOn.Velocity);
+                int bend = BendFromCents(cents);
+                SendRawPitchBend(channel, bend);
+                channelCurrentBend[channel] = bend;
             }
-
-            // This synth needs: note-on first, then bend
-            SendRawNoteOn(channel, noteOn.NoteNumber, noteOn.Velocity);
-            SendRawPitchBend(channel, BendFromCents(cents));
         }
 
         private void ProcessNoteOff(NoteEvent noteOff)
         {
             if (midiOut == null) return;
 
+            //handle b5 modifier key release (note 83) in C6 Sustain mode
+            if (noteOff.NoteNumber == 83 && rbC6Sustain.Checked)
+            {
+                b5Held = false;
+                BendActiveNotesToTargets();
+                return;
+            }
+
             //reset c6Held modifier state
             if (noteOff.NoteNumber == 84)
             {
                 c6Held = false;
 
-                // Send C6 normally on channel 1 unless c6Modifier24tet radio button is checked
+                // In C6 Sustain mode, release all sustained notes when c6 is released
+                if (rbC6Sustain.Checked)
+                {
+                    StopAllGlides();
+                    ReleaseSustainedNotes();
+                    return;
+                }
+
+                // Send C6 normally on channel 1 unless a c6 modifier mode is checked
                 if (!rbC6Modifier24tet.Checked)
                 {
                     SendRawNoteOff(1, 84);
                 }
+                return;
+            }
+
+            // In C6 Sustain mode, suppress note-off while c6 is held
+            if (rbC6Sustain.Checked && c6Held)
+            {
+                return;
+            }
+
+            // In C6 Sustain mode with b5 held, ignore note-offs for muted target notes
+            if (rbC6Sustain.Checked && b5Held)
+            {
                 return;
             }
 
@@ -207,10 +315,104 @@ namespace splitKBmicrotone
             // Note-off first, then reset bend silently
             SendRawNoteOff(channel, noteOff.NoteNumber);
             SendRawPitchBend(channel, PitchBendCenter);
+            channelCurrentBend.TryRemove(channel, out _);
 
             lock (channelLock)
             {
                 freeChannels.Enqueue(channel);
+            }
+        }
+
+        private void BendActiveNotesToTargets()
+        {
+            lock (b5Lock)
+            {
+                // pair active notes with target notes in order
+                int count = Math.Min(b5ActiveNotes.Count, b5TargetNotes.Count);
+                for (int i = 0; i < count; i++)
+                {
+                    var (channel, originalNote) = b5ActiveNotes[i];
+                    int targetNote = b5TargetNotes[i];
+
+                    // total bend from original note to target note in cents
+                    double targetCents = (targetNote - originalNote) * 100.0;
+                    int targetBend = BendFromCents(targetCents);
+
+                    // glide from wherever the channel currently is
+                    int startBend = channelCurrentBend.GetValueOrDefault(channel, PitchBendCenter);
+                    StartGlide(channel, startBend, targetBend);
+                }
+
+                b5TargetNotes.Clear();
+                b5ActiveNotes.Clear();
+            }
+        }
+
+        private void StartGlide(int channel, int startBend, int targetBend)
+        {
+            int totalSteps = GlideDurationMs / GlideIntervalMs;
+            int step = 0;
+
+            System.Threading.Timer? timer = null;
+            timer = new System.Threading.Timer(_ =>
+            {
+                step++;
+                if (step >= totalSteps)
+                {
+                    SendRawPitchBend(channel, targetBend);
+                    channelCurrentBend[channel] = targetBend;
+                    timer?.Dispose();
+                    lock (glideLock)
+                    {
+                        glideTimers.Remove(timer!);
+                    }
+                    return;
+                }
+
+                double t = (double)step / totalSteps;
+                int bend = startBend + (int)((targetBend - startBend) * t);
+                SendRawPitchBend(channel, bend);
+                channelCurrentBend[channel] = bend;
+            }, null, GlideIntervalMs, GlideIntervalMs);
+
+            lock (glideLock)
+            {
+                glideTimers.Add(timer);
+            }
+        }
+
+        private void StopAllGlides()
+        {
+            lock (glideLock)
+            {
+                foreach (var timer in glideTimers)
+                    timer.Dispose();
+                glideTimers.Clear();
+            }
+        }
+
+        private void ReleaseSustainedNotes()
+        {
+            lock (sustainLock)
+            {
+                foreach (var (channel, noteNumber) in sustainedNotes)
+                {
+                    SendRawNoteOff(channel, noteNumber);
+
+                    // If it used an MPE channel, reset bend and return channel to pool
+                    if (channel >= FirstVoiceChannel && channel <= LastVoiceChannel)
+                    {
+                        SendRawPitchBend(channel, PitchBendCenter);
+                        channelCurrentBend.TryRemove(channel, out _);
+                        noteToChannel.TryRemove(noteNumber, out _);
+
+                        lock (channelLock)
+                        {
+                            freeChannels.Enqueue(channel);
+                        }
+                    }
+                }
+                sustainedNotes.Clear();
             }
         }
 
@@ -257,6 +459,8 @@ namespace splitKBmicrotone
             midiIn?.Dispose();
             midiIn = null;
 
+            StopAllGlides();
+
             if (midiOut != null)
             {
                 foreach (var kvp in noteToChannel)
@@ -265,11 +469,14 @@ namespace splitKBmicrotone
                     SendRawPitchBend(kvp.Value, PitchBendCenter);
                 }
 
+                ReleaseSustainedNotes();
+
                 midiOut.Dispose();
                 midiOut = null;
             }
 
             noteToChannel.Clear();
+            channelCurrentBend.Clear();
 
             lock (channelLock)
             {
