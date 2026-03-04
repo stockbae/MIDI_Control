@@ -35,6 +35,7 @@ namespace splitKBmicrotone
             rbQuarterToneUp.CheckedChanged += (_, _) => UpdateTuningMode();
             rbC6Modifier24tet.CheckedChanged += (_, _) => UpdateTuningMode();
             rbJustIntonationC.CheckedChanged += (_, _) => UpdateTuningMode();
+            rbHarmonicCascade.CheckedChanged += (_, _) => UpdateTuningMode();
         }
 
         private void UpdateTuningMode()
@@ -47,7 +48,21 @@ namespace splitKBmicrotone
                 getCentsForNote = Tuning_c6Modifier24tet;
             else if (rbJustIntonationC.Checked)
                 getCentsForNote = Tuning_JustIntonationC;
+            else if (rbHarmonicCascade.Checked)
+                getCentsForNote = Tuning_HarmonicCascade;
         }
+        //array of harmonic ratios for strum method
+        private static readonly (int num, int den)[] HarmonicRatios =
+        {
+            (3,2),
+            (4,3),
+            (5,4),
+            (6,5),
+            (7,4),
+            (9,8),
+            (8,5)
+        };
+        private readonly Random rand = new();
 
         //METHODS FOR TUNING OPTIONS------------------------
         //
@@ -63,7 +78,64 @@ namespace splitKBmicrotone
             int degree = midiNote % 12;
             return justOffsets[degree];
         }
-        
+
+        private static double Tuning_HarmonicCascade(int midiNote) => 0.0;//unused, cascade bypasses getCentsForNote
+
+
+
+        //track which midi note was actually sent on each channel for harmonic cascade note-off
+        private readonly ConcurrentDictionary<int, int> channelToHarmonicNote = new();
+
+        private void ProcessHarmonicCascade(NoteOnEvent noteOn)
+        {
+            if (midiOut == null) return;
+
+            int baseNote = noteOn.NoteNumber;
+
+            // Always play base note normally on channel 1
+            SendRawNoteOn(1, baseNote, noteOn.Velocity);
+
+            int extraNotes = rand.Next(4, 8); // 4–7 extra harmonic notes
+
+            // Sort selected ratios ascending so the strum goes upward
+            var selectedRatios = Enumerable.Range(0, extraNotes)
+                .Select(_ => HarmonicRatios[rand.Next(HarmonicRatios.Length)])
+                .OrderBy(r => (double)r.num / r.den)
+                .ToArray();
+
+            for (int i = 0; i < selectedRatios.Length; i++)
+            {
+                var ratio = selectedRatios[i];
+                double ratioValue = (double)ratio.num / ratio.den;
+                double totalCents = 1200.0 * Math.Log(ratioValue, 2);
+
+                // Offset the MIDI note upward by whole semitones, bend the remainder
+                int semitoneOffset = (int)(totalCents / 100.0);
+                double remainderCents = totalCents - (semitoneOffset * 100.0);
+
+                int harmonicNote = baseNote + semitoneOffset;
+                if (harmonicNote > 127) continue;
+
+                int channel;
+
+                lock (channelLock)
+                {
+                    if (freeChannels.Count == 0)
+                        return;
+
+                    channel = freeChannels.Dequeue();
+                    int key = baseNote * 10 + i;
+                    noteToChannel[key] = channel;
+                    channelToHarmonicNote[key] = harmonicNote;
+                }
+
+                // Stagger each harmonic for upward strum effect
+                Thread.Sleep(30 * (i + 1));
+
+                SendRawNoteOn(channel, harmonicNote, noteOn.Velocity);
+                SendRawPitchBend(channel, BendFromCents(remainderCents));
+            }
+        }
 
         private void InitializeMidi()
         {
@@ -134,7 +206,7 @@ namespace splitKBmicrotone
                     break;
 
                 default:
-                    // Block keyboard pitch bend
+                    //block keyboard pitch bend
                     break;
             }
         }
@@ -143,11 +215,17 @@ namespace splitKBmicrotone
         {
             if (midiOut == null) return;
 
+            if (rbHarmonicCascade.Checked)//harmonic strum hookup
+            {
+                ProcessHarmonicCascade(noteOn);
+                return;
+            }
+
             //set the c6Held modifier state
             if (noteOn.NoteNumber == 84)
             {
                 c6Held = true;
-                // Send C6 normally on channel 1 unless c6Modifier24tet radio button is checked
+                //send C6 normally on channel 1 unless c6Modifier24tet radio button is checked
                 if (!rbC6Modifier24tet.Checked)
                 {
                     SendRawNoteOn(1, 84, noteOn.Velocity);
@@ -157,7 +235,7 @@ namespace splitKBmicrotone
 
             double cents = getCentsForNote(noteOn.NoteNumber);
 
-            // Passthrough: no MPE, just forward on channel 1
+            //passthrough: no MPE, just forward on channel 1
             if (cents == 0.0)
             {
                 SendRawNoteOn(1, noteOn.NoteNumber, noteOn.Velocity);
@@ -175,7 +253,7 @@ namespace splitKBmicrotone
                 noteToChannel[noteOn.NoteNumber] = channel;
             }
 
-            // This synth needs: note-on first, then bend
+            //note-on first, then bend. required order by oxi coral
             SendRawNoteOn(channel, noteOn.NoteNumber, noteOn.Velocity);
             SendRawPitchBend(channel, BendFromCents(cents));
         }
@@ -184,12 +262,37 @@ namespace splitKBmicrotone
         {
             if (midiOut == null) return;
 
+            if (rbHarmonicCascade.Checked) //make sure all harmonic cascade notes turn off when base note is released
+            {
+                SendRawNoteOff(1, noteOff.NoteNumber);
+
+                int baseNote = noteOff.NoteNumber;
+                // Match keys baseNote*10+0, baseNote*10+1, baseNote*10+2
+                for (int i = 0; i < 3; i++)
+                {
+                    int key = baseNote * 10 + i;
+                    if (noteToChannel.TryRemove(key, out int ch))
+                    {
+                        channelToHarmonicNote.TryRemove(key, out int harmonicNote);
+                        SendRawNoteOff(ch, harmonicNote);
+                        SendRawPitchBend(ch, PitchBendCenter);
+
+                        lock (channelLock)
+                        {
+                            freeChannels.Enqueue(ch);
+                        }
+                    }
+                }
+
+                return;
+            }
+
             //reset c6Held modifier state
             if (noteOff.NoteNumber == 84)
             {
                 c6Held = false;
 
-                // Send C6 normally on channel 1 unless c6Modifier24tet radio button is checked
+                //send C6 normally on channel 1 unless c6Modifier24tet radio button is checked
                 if (!rbC6Modifier24tet.Checked)
                 {
                     SendRawNoteOff(1, 84);
@@ -204,7 +307,7 @@ namespace splitKBmicrotone
                 return;
             }
 
-            // Note-off first, then reset bend silently
+            //note-off first, then reset bend silently
             SendRawNoteOff(channel, noteOff.NoteNumber);
             SendRawPitchBend(channel, PitchBendCenter);
 
@@ -270,6 +373,7 @@ namespace splitKBmicrotone
             }
 
             noteToChannel.Clear();
+            channelToHarmonicNote.Clear();
 
             lock (channelLock)
             {

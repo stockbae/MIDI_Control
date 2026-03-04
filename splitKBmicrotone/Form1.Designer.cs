@@ -12,6 +12,7 @@
         private RadioButton rbQuarterToneUp;
         private RadioButton rbC6Modifier24tet;
         private RadioButton rbJustIntonationC;
+        private RadioButton rbHarmonicCascade;
         protected override void Dispose(bool disposing)
         {
             if (disposing && (components != null))
@@ -33,6 +34,7 @@
             this.rbQuarterToneUp = new RadioButton();
             this.rbC6Modifier24tet = new RadioButton();
             this.rbJustIntonationC = new RadioButton();
+            this.rbHarmonicCascade = new RadioButton();
             this.SuspendLayout();
             this.lblMidiIn.Location = new Point(20, 20);
             this.lblMidiIn.Size = new Size(80, 23);
@@ -59,6 +61,9 @@
             this.rbJustIntonationC.Location = new Point(20, 115);
             this.rbJustIntonationC.Size = new Size(140, 23);
             this.rbJustIntonationC.Text = "Just Intonation (C)";
+            this.rbHarmonicCascade.Location = new Point(170, 115);
+            this.rbHarmonicCascade.Size = new Size(140, 23);
+            this.rbHarmonicCascade.Text = "Harmonic Cascade";
             this.btnStart.Location = new Point(100, 150);
             this.btnStart.Size = new Size(100, 30);
             this.btnStart.Text = "Start";
@@ -73,6 +78,7 @@
             this.Controls.Add(this.rbQuarterToneUp);
             this.Controls.Add(this.rbC6Modifier24tet);
             this.Controls.Add(this.rbJustIntonationC);
+            this.Controls.Add(this.rbHarmonicCascade);
             this.Controls.Add(this.btnStart);
             this.Text = "Split KB Microtone";
             this.ResumeLayout(false);
